@@ -107,3 +107,25 @@ def test_stale_receipt_on_delete_is_not_an_error(aws, settings):
     assert w.handle(stale) == "completed"
     assert w.ledger.get("o1-0")["status"] == DONE
     assert w.metrics.totals["StaleReceipts"] == 1
+
+
+def test_outcomes_are_recorded_for_the_floor_feed(aws, settings):
+    w = make_worker(aws, settings)
+    send(aws, task_id="o1-0")
+    send(aws, task_id="o1-0")  # duplicate copy
+    msgs = receive(aws)
+    assert [w.handle(m) for m in msgs] == ["completed", "duplicate"]
+    events = w.events_since(0)
+    assert [e["outcome"] for e in events] == ["completed", "duplicate"]
+    assert events[0]["task_id"] == "o1-0" and events[0]["location"] == "A" and events[0]["request_id"] == "req-1"
+    assert w.events_since(events[-1]["ts"]) == []
+
+
+def test_final_failure_is_flagged_for_dead_letter(aws, settings):
+    w = make_worker(aws, settings, failure_rate=1.0)
+    send(aws)
+    for _ in range(settings.max_receive_count):
+        [msg] = receive(aws)
+        w.handle(msg)
+    flags = [e["dead_letter_next"] for e in w.events_since(0)]
+    assert flags == [False, False, True]

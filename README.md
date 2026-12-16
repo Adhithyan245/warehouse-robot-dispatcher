@@ -8,6 +8,40 @@ delivers at least once.
 
 Python · FastAPI · Docker · Amazon SQS · DynamoDB · CloudWatch · LocalStack · pytest · GitHub Actions
 
+![Live warehouse floor during a 10,000-task run](docs/floor-live.png)
+
+## The warehouse floor (UI)
+
+The order service serves a live floor view at **http://localhost:8000**. It isn't a mock-up:
+it shows the running system.
+
+- **Inbound dock:** the real SQS queue depth, drawn as stacked crates. Above, mid-run, 6,618
+  tasks are queued.
+- **Racks and robots:** one robot per worker process. Each task's `location` maps to a rack
+  bay. A robot drives to the bay, scans it, then either carries a green tote to **pack-out**
+  or flashes red for a missed pick. On the third miss, the crate flies into the
+  **dead-letter** bin.
+- **Ledger gate:** duplicate deliveries that the DynamoDB ledger blocked appear as violet pop-ups.
+- **Sidebar:** exact counters, throughput computed from server timestamps, robot health, and
+  an event log with request IDs.
+
+Real throughput (hundreds of picks per second) is far too fast to animate trip by trip, so
+**counters are exact, and the robots replay a sample of real events**: a "×60" badge means
+one drawn trip stands for 60 real picks. The page states this in its footer.
+
+**Simulation mode.** If the page can't reach the API (opened as a file, or hosted statically),
+it runs the dispatcher's rules in the browser: 10% misses, retry with exponential backoff,
+dead-letter after 3 receives, client re-sends blocked by a ledger. A badge always shows
+**LIVE** or **SIMULATION**. Add `?demo` to the URL to force it.
+
+![Simulation mode](docs/floor-sim.png)
+
+How it's wired: each worker keeps its last 500 outcomes in memory and serves them at `/feed`.
+The order service's `/api/state` combines those with SQS queue depth. In Docker Compose it
+finds the worker replicas by resolving the service name `worker` (Docker DNS returns every
+replica), so `--scale worker=5` needs no configuration. The page is one HTML file with
+no build step and no external dependencies.
+
 ## Architecture
 
 ```mermaid
@@ -66,8 +100,10 @@ dispatcher/
   aws.py            boto3 client factory (LocalStack or AWS)
   ledger.py         idempotency state machine on DynamoDB
   metrics.py        batched CloudWatch metrics
-  order_service.py  FastAPI: POST /orders, /health, /ready
-  worker.py         FastAPI + poller threads: /health, /stats, /completed
+  order_service.py  FastAPI: POST /orders, /health, /ready, the floor UI (/ and /api/state)
+  worker.py         FastAPI + poller threads: /health, /stats, /completed, /feed
+  floor.py          finds workers and builds the /api/state snapshot
+  static/index.html the warehouse floor UI (canvas, no build step)
   infra.py          up | down | status | purge
 loadtest/run.py     10k-task load test with reconciliation
 tests/unit/         moto-based, no Docker needed
@@ -81,6 +117,7 @@ scripts/            local_stack.py (no-Docker mode), CI helpers
 
 ```bash
 docker compose up --build -d            # LocalStack, bootstrap, order service, 3 workers
+open http://localhost:8000              # the warehouse floor
 curl -X POST localhost:8000/orders -H 'content-type: application/json' \
      -d '{"order_id":"demo1","lines":[{"sku":"BOX-1","qty":2},{"sku":"TAPE-7","qty":1}]}'
 docker compose logs -f worker           # JSON logs; filter by request_id
@@ -109,9 +146,12 @@ python scripts/local_stack.py --ddb-local-dir path/to/dynamodb_local \
 python -m loadtest.run --tasks 10000
 ```
 
-Point the load test at the stack with `AWS_ENDPOINT_URL=http://localhost:5000`,
-`AWS_ENDPOINT_URL_SQS=http://localhost:9324`, `AWS_ENDPOINT_URL_DYNAMODB=http://localhost:8100` and
-`AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test`.
+Point the load test at the stack with `AWS_ENDPOINT_URL=http://127.0.0.1:5000`,
+`AWS_ENDPOINT_URL_SQS=http://127.0.0.1:9324`, `AWS_ENDPOINT_URL_DYNAMODB=http://127.0.0.1:8100` and
+`AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test`. The floor UI is at http://127.0.0.1:8000.
+
+Use `127.0.0.1`, not `localhost`, for these on Windows. There, `localhost` tries IPv6 first,
+and since these servers listen on IPv4 only, every request stalls for ~2 s (see Results, bug 4).
 
 On Windows, if DynamoDB Local dies with `Unable to establish loopback connection`, add
 `--java-socket-dir C:/Users/Public`. Java puts a socket file in the temp folder, and a long
@@ -133,15 +173,16 @@ nothing to host. Open CloudWatch → Dashboards → `WarehouseDispatcher`.
 ## Tests
 
 ```bash
-pytest -q tests/unit                                    # 17 tests, ~15 s, no Docker
+pytest -q tests/unit                                    # 25 tests, ~15 s, no Docker
 RUN_INTEGRATION=1 AWS_ENDPOINT_URL=http://localhost:4566 \
   AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test pytest -q tests/integration
 ```
 
 Unit tests cover the ledger state machine (claim, duplicate, lease takeover, stale owner
 rejected, failed→reclaim), every worker outcome (success, duplicate, failure, retry,
-DLQ redrive, malformed message), the HTTP API (validation, request-ID propagation into the
-queue) and the log format.
+DLQ redrive, malformed message, stale receipt), the HTTP API (validation, request-ID
+propagation into the queue), the floor API (worker discovery, unhealthy workers, DLQ counting)
+and the log format.
 
 **A lesson from writing them:** a 20-thread "only one claim wins" test *failed* against
 moto, with 2 winners. moto doesn't lock its in-memory table, so its conditional writes
@@ -157,7 +198,7 @@ upload results → `docker compose down -v`.
 
 ```bash
 python -m loadtest.run --tasks 10000 --failure-rate 0.1 \
-  --worker-urls http://localhost:8001,http://localhost:8002,http://localhost:8003
+  --worker-urls http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003
 ```
 
 It sends 100 orders × 100 lines, then **re-posts 5% of the orders** to simulate client
@@ -179,22 +220,24 @@ DynamoDB Local 3.3.2 (ledger), moto (CloudWatch). 3 workers × 4 polling threads
 | Metric | Result |
 |---|---|
 | Tasks submitted | 10,000 (+500 duplicate messages from 5 re-posted orders) |
-| Tasks completed | **9,991** |
-| Tasks dead-lettered (expected ≈ 10) | **9** |
+| Tasks completed | **9,990** |
+| Tasks dead-lettered (expected ≈ 10) | **10** |
 | Tasks unaccounted for (must be 0) | **0** |
 | Duplicate completions (must be 0) | **0** (from the workers' own lists, which also match the ledger exactly) |
 | Duplicate deliveries caught by the ledger | 500 of 500 |
-| Pick failures / observed failure rate | 1,078 / 9.7% (configured 10%) |
-| Attempts per task (theory ≈ 9,000 / 900 / 90) | 1: 9,020 · 2: 891 · 3: 89 |
-| Work spread across 3 workers | 3,312 / 3,336 / 3,343 |
-| Submit time / end-to-end time | 29.2 s / 33.7 s |
-| Throughput (end to end) | **~296 tasks/s** |
+| Pick failures / observed failure rate | 1,142 / 10.3% (configured 10%) |
+| Attempts per task (theory ≈ 9,000 / 900 / 90) | 1: 8,969 · 2: 930 · 3: 101 |
+| Work spread across 3 workers | 3,317 / 3,370 / 3,303 |
+| Submit time / end-to-end time | 6.5 s / 33.3 s |
+| Throughput (end to end) | **~300 tasks/s** |
 
 **How to read these numbers:**
-- Three runs gave 10, 11 and 9 dead-lettered tasks, consistent with the expected 10.
-- **Throughput is bounded by the load generator, not the workers.** Submitting took 29.2 s, and
-  the last task finished 4.5 s after the last order arrived. The workers' own ceiling wasn't
-  measured, and none of these numbers say anything about real AWS latency.
+- Every 10k run so far has dead-lettered 8 to 11 tasks, consistent with the expected 10.
+- **The workers are the bottleneck.** Submitting all 10,500 messages took 6.5 s, then the queue
+  drained at ~300 tasks/s. That's 3 workers × 4 threads, each task making about four sequential
+  local calls (receive, claim, complete, delete). The live screenshot above was taken during a
+  second run, with the backlog at 6,618. These are local-emulator numbers and say nothing about
+  real AWS latency.
 
 **Bugs the load test found (both fixed):**
 1. *Stale receipts.* An earlier run with moto as the SQS emulator was slow enough that workers
@@ -212,6 +255,12 @@ DynamoDB Local 3.3.2 (ledger), moto (CloudWatch). 3 workers × 4 polling threads
    message would be harmless anyway, since the ledger drops it as a duplicate.
 3. *Counters spanning runs.* Worker `/stats` counters are lifetime totals, so a second run on the
    same workers double-counted failures. The load test now subtracts a starting snapshot.
+4. *`localhost` cost 2 s per request (found while building the UI).* On Windows, `localhost`
+   resolves to IPv6 `::1` first, but the local servers listen on IPv4 only, so every call stalled
+   ~2 s before falling back. It made the UI's `/api/state` slow and clumpy, and it throttled the
+   load test's own order submission (29.2 s then, 6.5 s now). An earlier version of this README
+   concluded that "the load generator is the bottleneck". That was this artifact, not the system.
+   Local URLs now use `127.0.0.1`.
 
 ## Cost and the AWS free tier
 
@@ -254,6 +303,10 @@ publishes to them, and they expire after 15 months.
   durable state.
 - **Local throughput isn't AWS throughput.** LocalStack/moto run on one machine and have
   different latency. Treat load-test numbers as relative, not as a statement about AWS.
+- **The floor UI polls.** Every open browser makes `/api/state` call every worker once per second,
+  and each worker keeps only its last 500 outcomes. That's fine for a handful of robots and
+  viewers. At fleet scale, workers would publish events (SNS/Kinesis) and the UI would subscribe
+  over a WebSocket.
 - **No auth on the HTTP API, no TLS, no IAM least-privilege policy.** Out of scope for a local
   demo. In production: IAM roles per service and API Gateway or ALB authentication.
 - **One task per order line.** Real systems batch picks by zone and route robots, which is a

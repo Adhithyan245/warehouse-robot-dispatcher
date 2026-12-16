@@ -34,6 +34,7 @@ services:
     environment:
       <<: *aws-env
       SERVICE: dispatcher.order_service:app
+      WORKER_DNS: worker          # resolves to every worker replica, for the floor UI
     ports: ["8000:8000"]
     depends_on:
       bootstrap: { condition: service_completed_successfully }

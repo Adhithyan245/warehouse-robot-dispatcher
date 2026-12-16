@@ -55,12 +55,14 @@ def main() -> None:
 
     logs = ROOT / ".local-logs"
     logs.mkdir(exist_ok=True)
+    # 127.0.0.1, never "localhost": on Windows "localhost" tries IPv6 (::1) first, and since these
+    # servers listen on IPv4 only, every request would stall ~2 s before falling back.
     env = {
         **os.environ,
         "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_REGION": "us-east-1",
-        "AWS_ENDPOINT_URL": "http://localhost:5000",
-        "AWS_ENDPOINT_URL_DYNAMODB": "http://localhost:8100",
-        **({"AWS_ENDPOINT_URL_SQS": "http://localhost:9324"} if args.elasticmq_jar else {}),
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:5000",
+        "AWS_ENDPOINT_URL_DYNAMODB": "http://127.0.0.1:8100",
+        **({"AWS_ENDPOINT_URL_SQS": "http://127.0.0.1:9324"} if args.elasticmq_jar else {}),
         "METRICS_FLUSH_S": os.environ.get("METRICS_FLUSH_S", "10"),
         "PYTHONPATH": str(ROOT),
     }
@@ -80,21 +82,22 @@ def main() -> None:
         spawn("moto", [PY, "-m", "moto.server", "-p", "5000"])
         if args.elasticmq_jar:
             spawn("elasticmq", ["java", *java_opts, "-jar", str(Path(args.elasticmq_jar))])
-            wait_http("http://localhost:9324/?Action=ListQueues")
-        wait_http("http://localhost:8100")
-        wait_http("http://localhost:5000/moto-api/")
+            wait_http("http://127.0.0.1:9324/?Action=ListQueues")
+        wait_http("http://127.0.0.1:8100")
+        wait_http("http://127.0.0.1:5000/moto-api/")
         subprocess.run([PY, "-m", "dispatcher.infra", "up"], cwd=ROOT, env=env, check=True)
 
         uv = [PY, "-m", "uvicorn", "--host", "127.0.0.1", "--no-access-log"]
-        spawn("order-service", uv + ["dispatcher.order_service:app", "--port", "8000"])
+        worker_urls = ",".join(f"http://127.0.0.1:{8000 + i}" for i in range(1, args.workers + 1))
+        spawn("order-service", uv + ["dispatcher.order_service:app", "--port", "8000"], {"WORKER_URLS": worker_urls})
         for i in range(1, args.workers + 1):
             spawn(f"worker-{i}", uv + ["dispatcher.worker:app", "--port", str(8000 + i)],
                   {"WORKER_ID": f"robot-{i}", "FAILURE_RATE": args.failure_rate})
-        wait_http("http://localhost:8000/health")
+        wait_http("http://127.0.0.1:8000/health")
         for i in range(1, args.workers + 1):
-            wait_http(f"http://localhost:{8000 + i}/health")
-        urls = ",".join(f"http://localhost:{8000 + i}" for i in range(1, args.workers + 1))
-        print(f"stack up. order service http://localhost:8000  workers {urls}", flush=True)
+            wait_http(f"http://127.0.0.1:{8000 + i}/health")
+        urls = ",".join(f"http://127.0.0.1:{8000 + i}" for i in range(1, args.workers + 1))
+        print(f"stack up. order service http://127.0.0.1:8000  workers {urls}", flush=True)
         print(f"logs in {logs}. Ctrl+C to stop.", flush=True)
         while all(p.poll() is None for p in procs):
             time.sleep(1)
