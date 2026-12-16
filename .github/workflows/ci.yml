@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: requirements-dev.txt }
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q tests/unit
+
+  integration:
+    needs: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: requirements-dev.txt }
+      - run: pip install -r requirements-dev.txt
+
+      - name: Start stack (failures off, so functional tests are deterministic)
+        run: |
+          FAILURE_RATE=0.0 docker compose up -d --build
+          bash scripts/wait_healthy.sh
+
+      - name: Integration tests (real DynamoDB semantics via LocalStack)
+        run: RUN_INTEGRATION=1 pytest -q tests/integration
+
+      - name: Restart workers with 10% failure rate
+        run: |
+          FAILURE_RATE=0.1 docker compose up -d --no-deps --force-recreate worker
+          bash scripts/wait_healthy.sh
+
+      - name: Smoke load test (2,000 tasks; the full 10k run is documented in the README)
+        run: |
+          python -m loadtest.run --tasks 2000 --failure-rate 0.1 \
+            --worker-urls "$(bash scripts/worker_urls.sh)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: loadtest-results, path: loadtest/results/ }
+
+      - name: Service logs on failure
+        if: failure()
+        run: docker compose logs --tail 200
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

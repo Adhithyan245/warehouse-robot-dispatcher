@@ -1,0 +1,59 @@
+# Local stack: LocalStack (SQS, DynamoDB, CloudWatch) + order service + 3 robot workers.
+#   docker compose up --build -d
+#   docker compose down -v        # tear everything down
+
+x-aws-env: &aws-env
+  AWS_ENDPOINT_URL: http://localstack:4566
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test          # LocalStack accepts any credentials
+  AWS_SECRET_ACCESS_KEY: test
+  VISIBILITY_TIMEOUT_S: ${VISIBILITY_TIMEOUT_S:-30}
+  MAX_RECEIVE_COUNT: ${MAX_RECEIVE_COUNT:-3}
+  METRICS_FLUSH_S: ${METRICS_FLUSH_S:-10}
+
+services:
+  localstack:
+    image: localstack/localstack:${LOCALSTACK_VERSION:-4.0}
+    ports: ["4566:4566"]
+    environment:
+      SERVICES: sqs,dynamodb,cloudwatch
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4566/_localstack/health"]
+      interval: 5s
+      retries: 20
+
+  bootstrap:
+    build: .
+    command: ["python", "-m", "dispatcher.infra", "up"]
+    environment: *aws-env
+    depends_on:
+      localstack: { condition: service_healthy }
+
+  order-service:
+    build: .
+    environment:
+      <<: *aws-env
+      SERVICE: dispatcher.order_service:app
+    ports: ["8000:8000"]
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+    healthcheck: &probe
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      retries: 3
+
+  worker:
+    build: .
+    environment:
+      <<: *aws-env
+      SERVICE: dispatcher.worker:app
+      FAILURE_RATE: ${FAILURE_RATE:-0.1}
+      PICK_TIME_MS: ${PICK_TIME_MS:-0}
+      POLL_THREADS: ${POLL_THREADS:-4}
+      RETRY_BACKOFF_S: ${RETRY_BACKOFF_S:-2}
+    deploy:
+      replicas: ${WORKERS:-3}
+    ports: ["8001-8010:8000"]   # each replica gets its own host port for /stats
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+    healthcheck: *probe
