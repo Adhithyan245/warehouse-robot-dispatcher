@@ -5,6 +5,7 @@ requires-python = ">=3.11"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # so plain `pytest` (as in CI) can import the dispatcher package
 markers = ["integration: needs the docker compose stack (RUN_INTEGRATION=1)"]
 filterwarnings = ["ignore::DeprecationWarning"]
 
