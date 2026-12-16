@@ -22,7 +22,10 @@ def aws(settings, monkeypatch):
 
     for k, v in {"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_DEFAULT_REGION": "us-east-1"}.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    # Clear every endpoint override, including per-service ones like AWS_ENDPOINT_URL_SQS:
+    # boto3 honours those by itself, and would send "mocked" calls to a real local stack.
+    for k in [k for k in os.environ if k.startswith("AWS_ENDPOINT_URL")]:
+        monkeypatch.delenv(k)
     with mock_aws():
         urls = infra.create_queues(settings)
         infra.create_ledger(settings)
