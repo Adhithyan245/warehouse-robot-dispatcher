@@ -1,0 +1,31 @@
+# In-cluster LocalStack for local runs and CI. Skip this file on real AWS.
+# Same version as docker-compose.yml, so both local setups behave alike.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: localstack, namespace: dispatcher }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: localstack } }
+  template:
+    metadata: { labels: { app: localstack } }
+    spec:
+      containers:
+        - name: localstack
+          image: localstack/localstack:4.0
+          ports: [{ containerPort: 4566 }]
+          env:
+            # Makes the queue URLs LocalStack hands out resolvable from other pods.
+            # (boto3 sends requests to AWS_ENDPOINT_URL either way.)
+            - { name: LOCALSTACK_HOST, value: "localstack.dispatcher.svc.cluster.local:4566" }
+          readinessProbe:
+            httpGet: { path: /_localstack/health, port: 4566 }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: localstack, namespace: dispatcher }
+spec:
+  selector: { app: localstack }
+  ports: [{ port: 4566, targetPort: 4566 }]

@@ -7,6 +7,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY dispatcher ./dispatcher
+# The load test ships in the image so it can run inside a cluster (k8s/loadtest-job.yaml).
+COPY loadtest/*.py ./loadtest/
 
 # Run as non-root
 RUN useradd --create-home app

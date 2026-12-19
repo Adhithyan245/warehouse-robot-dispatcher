@@ -1,0 +1,78 @@
+name: Kubernetes chaos test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+      - run: terraform fmt -check -recursive infra/terraform
+      - run: terraform -chdir=infra/terraform init -backend=false -input=false
+      - run: terraform -chdir=infra/terraform validate
+
+  kind-chaos:
+    needs: terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AWS_ACCESS_KEY_ID: test          # LocalStack accepts any credentials
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - uses: hashicorp/setup-terraform@v4
+        with: { terraform_wrapper: false }   # tflocal calls terraform directly
+      - uses: helm/kind-action@v1.15.2
+        with: { config: k8s/kind-config.yaml, cluster_name: dispatcher }
+
+      - name: Start LocalStack in the cluster
+        run: |
+          kubectl apply -f k8s/namespace.yaml -f k8s/localstack.yaml
+          kubectl -n dispatcher rollout status deploy/localstack --timeout=300s
+
+      - name: Build the image and load it into kind
+        run: |
+          docker build -t warehouse-dispatcher:dev .
+          kind load docker-image warehouse-dispatcher:dev --name dispatcher
+
+      - name: Provision queues, ledger, alarm and IAM policy with Terraform
+        run: |
+          kubectl -n dispatcher port-forward svc/localstack 4566:4566 >/tmp/port-forward.log 2>&1 &
+          for _ in $(seq 1 30); do curl -sf http://localhost:4566/_localstack/health >/dev/null && break; sleep 1; done
+          pip install terraform-local==0.27.0
+          cd infra/terraform
+          tflocal init -input=false
+          tflocal apply -auto-approve -input=false
+          tflocal output
+
+      - name: Deploy the order service and robot workers
+        run: |
+          kubectl apply -f k8s/config-local.yaml -f k8s/app.yaml
+          kubectl -n dispatcher rollout status deploy/order-service --timeout=180s
+          kubectl -n dispatcher rollout status deploy/worker --timeout=180s
+          kubectl -n dispatcher get pods -o wide
+
+      - name: Chaos test (kill a worker mid-run, then reconcile)
+        run: TASKS=2000 ./scripts/chaos_test.sh
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: chaos-results
+          path: chaos-results.json
+          if-no-files-found: ignore
+
+      - name: Cluster state and logs on failure
+        if: failure()
+        run: |
+          kubectl -n dispatcher get pods -o wide || true
+          kubectl -n dispatcher get events --sort-by=.lastTimestamp | tail -40 || true
+          kubectl -n dispatcher logs deploy/order-service --tail=100 || true
+          kubectl -n dispatcher logs -l app=worker --tail=60 --prefix || true
+          kubectl -n dispatcher logs deploy/localstack --tail=60 || true

@@ -7,3 +7,8 @@ __pycache__/
 loadtest/results/*.json
 !loadtest/results/sample-*.json
 .claude/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*

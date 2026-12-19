@@ -4,7 +4,8 @@ Combines SQS queue depth with each robot worker's /feed (health, exact
 counters, recent outcomes). Workers are found either from WORKER_URLS
 (comma-separated, used by the no-Docker launcher) or by resolving
 WORKER_DNS: in Docker Compose the service name "worker" resolves to the IP
-of every replica, so scaling workers needs no configuration.
+of every replica (in Kubernetes, a headless Service does the same), so
+scaling workers needs no configuration.
 """
 from __future__ import annotations
 
@@ -25,7 +26,11 @@ def discover_workers() -> list[str]:
     host = os.environ.get("WORKER_DNS", "")
     if not host:
         return []
-    port = int(os.environ.get("WORKER_PORT", "8000"))
+    return resolve_workers(host, int(os.environ.get("WORKER_PORT", "8000")))
+
+
+def resolve_workers(host: str, port: int = 8000) -> list[str]:
+    """One URL per address the name resolves to (a Compose service or a headless k8s Service)."""
     try:
         ips = sorted({info[4][0] for info in socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)})
     except socket.gaierror:

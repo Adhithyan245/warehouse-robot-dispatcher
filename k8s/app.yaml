@@ -1,0 +1,79 @@
+# The order service and the robot workers. One image for both (see Dockerfile);
+# SERVICE picks the app module, the same way docker-compose.yml does.
+#
+# enableServiceLinks is off because the "worker" Service would otherwise inject
+# WORKER_PORT=tcp://... into every pod, and floor.py reads WORKER_PORT as a number.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: order-service, namespace: dispatcher }
+spec:
+  replicas: 2   # stateless: task IDs are deterministic, so either replica can take any order
+  selector: { matchLabels: { app: order-service } }
+  template:
+    metadata: { labels: { app: order-service } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: order-service
+          image: warehouse-dispatcher:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: SERVICE, value: "dispatcher.order_service:app" }
+          envFrom:
+            - configMapRef: { name: dispatcher-config }
+            - secretRef: { name: aws-credentials }
+          ports: [{ containerPort: 8000 }]
+          # /ready checks SQS is reachable, so traffic waits for the queue;
+          # /health only says the process is alive, so a slow SQS never causes a restart loop.
+          readinessProbe: { httpGet: { path: /ready, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, failureThreshold: 3 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: order-service, namespace: dispatcher }
+spec:
+  selector: { app: order-service }
+  ports: [{ port: 8000, targetPort: 8000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: worker, namespace: dispatcher }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: worker } }
+  template:
+    metadata: { labels: { app: worker } }
+    spec:
+      enableServiceLinks: false
+      # On SIGTERM the pollers stop receiving and finish their current batch.
+      # A batch is at most 10 messages per thread, so 20 s is plenty.
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: worker
+          image: warehouse-dispatcher:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: SERVICE, value: "dispatcher.worker:app" }
+          envFrom:
+            - configMapRef: { name: dispatcher-config }
+            - secretRef: { name: aws-credentials }
+          ports: [{ containerPort: 8000 }]
+          # /health fails if a polling thread has stalled for 60 s, so a stuck robot gets restarted.
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, failureThreshold: 6 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+---
+# Headless (no cluster IP): DNS returns one address per ready worker pod. The
+# floor UI and the load test use that to reach every robot, as Docker DNS does in Compose.
+apiVersion: v1
+kind: Service
+metadata: { name: worker, namespace: dispatcher }
+spec:
+  clusterIP: None
+  selector: { app: worker }
+  ports: [{ port: 8000, targetPort: 8000 }]

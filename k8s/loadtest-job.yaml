@@ -1,0 +1,28 @@
+# The load test, run inside the cluster so it can reach every robot pod
+# directly (one address per pod via the headless "worker" Service). Used by
+# scripts/chaos_test.sh, which sets TASKS before applying it.
+apiVersion: batch/v1
+kind: Job
+metadata: { name: loadtest, namespace: dispatcher }
+spec:
+  backoffLimit: 0             # a failed reconciliation must fail the run, not retry it
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      containers:
+        - name: loadtest
+          image: warehouse-dispatcher:dev
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: { name: dispatcher-config }
+            - secretRef: { name: aws-credentials }
+          env:
+            - { name: TASKS, value: "2000" }
+          command: ["python", "-m", "loadtest.run"]
+          args:
+            - --tasks=$(TASKS)
+            - --order-url=http://order-service.dispatcher.svc.cluster.local:8000
+            - --worker-dns=worker.dispatcher.svc.cluster.local
+            - --out=/tmp/results

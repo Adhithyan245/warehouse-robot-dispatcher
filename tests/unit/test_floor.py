@@ -47,3 +47,18 @@ def test_dlq_count_includes_messages_being_inspected(aws, settings):
     aws["sqs"].receive_message(QueueUrl=aws["dlq_url"], VisibilityTimeout=60, WaitTimeSeconds=0)  # someone looks at it
     snap = floor.snapshot(aws["sqs"], aws["task_url"], aws["dlq_url"], 0, worker_urls=[])
     assert snap["dlq"] == 1
+
+
+def test_worker_dns_gives_one_url_per_address(monkeypatch):
+    # A headless k8s Service (or a Compose service) resolves to every replica.
+    monkeypatch.delenv("WORKER_URLS", raising=False)
+    monkeypatch.setenv("WORKER_DNS", "worker.dispatcher.svc.cluster.local")
+    monkeypatch.setenv("WORKER_PORT", "8000")
+    answers = [(2, 1, 6, "", ("10.0.0.7", 8000)), (2, 1, 6, "", ("10.0.0.5", 8000)),
+               (2, 1, 6, "", ("10.0.0.7", 8000))]
+    monkeypatch.setattr(floor.socket, "getaddrinfo", lambda host, port, proto=0: answers)
+    assert floor.discover_workers() == ["http://10.0.0.5:8000", "http://10.0.0.7:8000"]
+
+
+def test_unresolvable_worker_dns_means_no_workers():
+    assert floor.resolve_workers("no-such-host.invalid") == []
