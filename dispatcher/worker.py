@@ -21,6 +21,7 @@ import logging
 import random
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 
 from botocore.exceptions import ClientError
@@ -61,6 +62,21 @@ class Worker:
         self._completed_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.last_poll: dict[str, float] = {}
+        # Recent outcomes for the floor UI. Bounded, so memory stays flat under load.
+        self.events: deque[dict] = deque(maxlen=500)
+        self._events_lock = threading.Lock()
+
+    def _event(self, outcome: str, task: dict, attempt: int, **extra) -> None:
+        with self._events_lock:
+            self.events.append({
+                "ts": time.time(), "worker_id": self.s.worker_id, "outcome": outcome,
+                "task_id": task.get("task_id"), "location": task.get("location"), "sku": task.get("sku"),
+                "attempt": attempt, "request_id": task.get("request_id"), **extra,
+            })
+
+    def events_since(self, since: float) -> list[dict]:
+        with self._events_lock:
+            return [e for e in self.events if e["ts"] > since]
 
     # -- one message -------------------------------------------------------
     def handle(self, msg: dict) -> str:
@@ -82,6 +98,7 @@ class Worker:
                 self._delete(msg)
                 self.metrics.incr("DuplicateDeliveries")
                 log.info("duplicate delivery dropped", extra={"task_id": task_id, "receive_count": receive_count})
+                self._event("duplicate", task, receive_count)
                 return "duplicate"
             if claim.outcome is ClaimOutcome.HELD:
                 self._delay(msg, self.s.retry_backoff_s)
@@ -100,6 +117,7 @@ class Worker:
                 log.warning("pick failed", extra={"task_id": task_id, "attempt": receive_count,
                                                   "error": str(e), "retry_in_s": None if final else backoff,
                                                   "dead_letter_next": final})
+                self._event("failed", task, receive_count, dead_letter_next=final)
                 return "failed"
             self.metrics.observe_latency_ms((time.perf_counter() - start) * 1000)
 
@@ -112,6 +130,7 @@ class Worker:
                 self.completed_ids.append(task_id)
             self.metrics.incr("TasksCompleted")
             log.info("task completed", extra={"task_id": task_id, "attempt": receive_count})
+            self._event("completed", task, receive_count)
             return "completed"
         finally:
             request_id_var.reset(token)
@@ -200,6 +219,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def stats():
         w = app.state.worker
         return {"worker_id": s.worker_id, "completed": len(w.completed_ids), "totals": dict(w.metrics.totals)}
+
+    @app.get("/feed")
+    def feed(since: float = 0.0):
+        """Everything the floor UI needs from one robot, in one call."""
+        w = app.state.worker
+        return {"worker_id": s.worker_id, "healthy": w.healthy(), "failure_rate": s.failure_rate,
+                "totals": dict(w.metrics.totals), "events": w.events_since(since)}
 
     @app.get("/completed")
     def completed():

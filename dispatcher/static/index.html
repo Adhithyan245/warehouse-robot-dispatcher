@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warehouse Dispatcher · Floor</title>
+<meta name="description" content="Live floor view of a warehouse robot task dispatcher built on Amazon SQS and a DynamoDB idempotency ledger.">
+<style>
+  :root {
+    --bg: #090d12; --panel: #0f151c; --panel-2: #131b24; --line: #1e2a36; --line-2: #2a3a4b;
+    --text: #d6e0ea; --dim: #7d8fa1; --faint: #4b5b6b;
+    --amber: #ffb020; --cyan: #35e0d2; --green: #3ddc84; --red: #ff4d5e; --violet: #a690ff;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.4 var(--sans); }
+  body { display: flex; flex-direction: column; min-height: 100vh; }
+
+  header {
+    display: flex; align-items: center; gap: 18px; padding: 14px 22px;
+    border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #0d131a, #0a0f14);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .mark { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
+          background: radial-gradient(circle at 30% 30%, #1d3a40, #0e1a1f); border: 1px solid #245058;
+          box-shadow: 0 0 18px #35e0d222 inset; }
+  .brand h1 { font-size: 15px; letter-spacing: .14em; text-transform: uppercase; margin: 0; font-weight: 650; white-space: nowrap; }
+  .brand p { margin: 2px 0 0; color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+          font: 600 11px/1 var(--mono); letter-spacing: .12em; border: 1px solid var(--line-2); color: var(--dim); white-space: nowrap; }
+  .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .pill.live { color: var(--green); border-color: #2a5a3e; } .pill.live i { background: var(--green); box-shadow: 0 0 10px var(--green); animation: blink 1.6s infinite; }
+  .pill.sim { color: var(--amber); border-color: #5e4a1c; } .pill.sim i { background: var(--amber); }
+  .pill.warn { color: var(--red); border-color: #5e2a30; } .pill.warn i { background: var(--red); }
+  @keyframes blink { 50% { opacity: .35; } }
+
+  .controls { display: flex; align-items: center; gap: 8px; }
+  select, button { font: 600 12px var(--sans); color: var(--text); background: var(--panel-2); border: 1px solid var(--line-2);
+                   border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+  button.primary { background: linear-gradient(180deg, #ffbf3d, #f59f00); color: #1b1300; border-color: #c98400; }
+  button.primary:hover { filter: brightness(1.08); }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; }
+  [hidden] { display: none !important; }  /* class display rules must not override the hidden attribute */
+  .seg button { border: 0; border-radius: 0; background: transparent; color: var(--dim); padding: 8px 10px; }
+  .seg button[aria-pressed="true"] { background: #1b2733; color: var(--text); }
+
+  main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 360px; min-height: 0; }
+  .stage { position: relative; display: flex; flex-direction: column; padding: 16px 16px 10px 22px; min-width: 0; }
+  .canvas-wrap { position: relative; flex: 1; min-height: 420px; border-radius: 14px; overflow: hidden;
+                 border: 1px solid var(--line); background: #0b1016; box-shadow: 0 20px 60px #0008 inset; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .banner { display: none; gap: 10px; align-items: flex-start; margin-bottom: 10px;
+            padding: 9px 14px; border-radius: 10px; background: #17130a; border: 1px solid #5e4a1c; color: #f3d9a4; font-size: 12.5px; }
+  .banner.show { display: flex; }
+  .banner b { color: var(--amber); }
+  .banner a { color: var(--amber); }
+  .banner button { margin-left: auto; background: transparent; border: 0; color: #c9a868; padding: 0 4px; font-size: 16px; line-height: 1; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 10px 2px 0; color: var(--dim); font-size: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .note { color: var(--faint); font-size: 11.5px; padding-top: 6px; }
+
+  aside { border-left: 1px solid var(--line); background: var(--panel); padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+  .section-title { font: 600 11px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); margin: 0 0 8px; display: flex; justify-content: space-between; }
+  .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .kpi { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; position: relative; overflow: hidden; }
+  .kpi::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent, var(--line-2)); }
+  .kpi .label { color: var(--dim); font-size: 11.5px; }
+  .kpi .value { font: 650 24px/1.2 var(--mono); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .kpi .sub { color: var(--faint); font-size: 11px; }
+  .spark { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .spark canvas { position: static; width: 100%; height: 64px; }
+  .roster { display: flex; flex-direction: column; gap: 6px; }
+  .bot { display: grid; grid-template-columns: 14px 1fr auto auto; gap: 10px; align-items: center; background: var(--panel-2);
+         border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font-size: 12.5px; }
+  .bot .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .bot .dot.bad { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .bot .name { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bot .name small { color: var(--faint); margin-left: 6px; }
+  .bot .n { font-family: var(--mono); color: var(--green); font-variant-numeric: tabular-nums; }
+  .bot .f { font-family: var(--mono); color: var(--red); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; }
+  .log { font: 11.5px/1.55 var(--mono); background: #0b1016; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; height: 240px; overflow: hidden; }
+  .log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+  .log .ok { color: var(--green); } .log .bad { color: var(--red); } .log .dup { color: var(--violet); } .log .dl { color: #ff8a95; } .log .sys { color: var(--amber); }
+  .empty { color: var(--faint); font-size: 12px; padding: 6px 2px; }
+  .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%) translateY(20px); opacity: 0; transition: .25s;
+           background: #121a22; border: 1px solid var(--line-2); border-radius: 10px; padding: 10px 14px; font-size: 13px; pointer-events: none; z-index: 10; }
+  .toast.show { opacity: 1; transform: translateX(-50%); }
+  .toast code { font-family: var(--mono); color: var(--cyan); }
+
+  @media (max-width: 980px) {
+    main { grid-template-columns: 1fr; }
+    aside { border-left: 0; border-top: 1px solid var(--line); }
+    .canvas-wrap { min-height: 360px; aspect-ratio: 5 / 3; flex: none; }
+    .brand p { display: none; }
+  }
+  @media (max-width: 620px) { header { flex-wrap: wrap; } .spacer { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="mark" aria-hidden="true">
+      <svg width="20" height="20" viewBox="0 0 20 20"><rect x="2" y="5" width="16" height="11" rx="3" fill="none" stroke="#35e0d2" stroke-width="1.6"/><circle cx="7" cy="10.5" r="1.6" fill="#35e0d2"/><circle cx="13" cy="10.5" r="1.6" fill="#35e0d2"/><path d="M10 5V2" stroke="#ffb020" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </div>
+    <div>
+      <h1>Warehouse Dispatcher</h1>
+      <p>Amazon SQS · DynamoDB idempotency ledger · retries &amp; dead-letter queue</p>
+    </div>
+  </div>
+  <div class="spacer"></div>
+  <span id="mode" class="pill"><i></i><span>CONNECTING</span></span>
+  <div class="controls">
+    <div class="seg" id="speed" hidden aria-label="Simulation speed">
+      <button data-speed="1" aria-pressed="true">1×</button><button data-speed="2" aria-pressed="false">2×</button><button data-speed="4" aria-pressed="false">4×</button>
+    </div>
+    <select id="size" aria-label="Order size">
+      <option value="10">10 lines</option><option value="50" selected>50 lines</option><option value="200">200 lines</option>
+    </select>
+    <button class="primary" id="drop">Drop an order</button>
+  </div>
+</header>
+
+<main>
+  <section class="stage">
+    <div class="banner" id="banner" role="status">
+      <div><b>Simulation.</b> No backend is reachable, so this page runs the dispatcher's rules in your browser:
+        10% pick failures, retry with backoff, dead-letter after 3 attempts, duplicates blocked by the ledger.
+        Run the real system and open <code>localhost:8000</code> for live data.</div>
+      <button id="banner-x" aria-label="Dismiss">×</button>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="floor" role="img" aria-label="Animated warehouse floor: robots pick tasks from racks and deliver them to pack-out"></canvas>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--amber)"></i>queued task / scanning</span>
+      <span><i style="background:var(--green)"></i>picked &amp; completed</span>
+      <span><i style="background:var(--red)"></i>missed pick → retry</span>
+      <span><i style="background:#7a1f2a;border:1px solid var(--red)"></i>dead-lettered after 3 misses</span>
+      <span><i style="background:var(--violet)"></i>duplicate blocked by ledger</span>
+    </div>
+    <div class="note" id="note">Counters are exact.</div>
+  </section>
+
+  <aside>
+    <div>
+      <h2 class="section-title"><span>System</span><span id="clock">--:--:--</span></h2>
+      <div class="kpis">
+        <div class="kpi" style="--accent:var(--amber)"><div class="label">Queued in SQS</div><div class="value" id="k-queue">0</div><div class="sub" id="k-inflight">0 in flight / backoff</div></div>
+        <div class="kpi" style="--accent:var(--green)"><div class="label">Completed</div><div class="value" id="k-done">0</div><div class="sub" id="k-tps">0.0 tasks/s</div></div>
+        <div class="kpi" style="--accent:var(--red)"><div class="label">Missed picks</div><div class="value" id="k-fail">0</div><div class="sub" id="k-rate">0.0% of attempts</div></div>
+        <div class="kpi" style="--accent:#b02a3a"><div class="label">Dead-lettered</div><div class="value" id="k-dlq">0</div><div class="sub">gave up after 3 tries</div></div>
+        <div class="kpi" style="--accent:var(--violet)"><div class="label">Duplicates blocked</div><div class="value" id="k-dup">0</div><div class="sub">by the DynamoDB ledger</div></div>
+        <div class="kpi" style="--accent:var(--cyan)"><div class="label">Done twice</div><div class="value" id="k-twice">0</div><div class="sub">in observed events · must stay 0</div></div>
+      </div>
+    </div>
+    <div>
+      <h2 class="section-title"><span>Throughput · 60 s</span><span id="k-peak">peak 0/s</span></h2>
+      <div class="spark"><canvas id="spark"></canvas></div>
+    </div>
+    <div>
+      <h2 class="section-title"><span>Robots</span><span>done · missed</span></h2>
+      <div class="roster" id="roster"><div class="empty">Waiting for robots…</div></div>
+    </div>
+    <div>
+      <h2 class="section-title"><span>Event log</span><span>request IDs</span></h2>
+      <div class="log" id="log" aria-live="off"></div>
+    </div>
+  </aside>
+</main>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+(() => {
+"use strict";
+
+// ---------------------------------------------------------------- layout --
+const W = 1200, H = 720;
+const COL = { floor: "#0d131a", grid: "#121a23", rack: "#17212c", rackEdge: "#283848", bay: "#101820",
+  amber: "#ffb020", cyan: "#35e0d2", green: "#3ddc84", red: "#ff4d5e", violet: "#a690ff",
+  text: "#c9d4df", dim: "#6f8193", faint: "#3f4e5d" };
+const RACKS = 6, BAYS = 8, RACK_X0 = 268, RACK_DX = 118, RACK_W = 40, RACK_Y0 = 132, RACK_H = 456;
+const Y_TOP = 92, Y_BOT = 628, HOME_X = 224, PACK_X = 1008, PACK_DROP_Y = 150;
+const INBOUND = { x: 26, y: 40, w: 168, h: 640 };
+const PACK = { x: 1030, y: 40, w: 146, h: 460 };
+const DLQ = { x: 1030, y: 528, w: 146, h: 152 };
+
+const bayPos = (r, b) => ({ x: RACK_X0 + r * RACK_DX + RACK_W / 2, y: RACK_Y0 + (b + 0.5) * RACK_H / BAYS });
+const aisleX = (r, lane) => RACK_X0 + r * RACK_DX + RACK_W + (RACK_DX - RACK_W) / 2 + lane;
+function locToBay(loc) {           // stable mapping of a task location string to a rack bay
+  let h = 2166136261;
+  for (const ch of String(loc || "")) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
+  h >>>= 0;
+  return { r: h % RACKS, b: (h >>> 8) % BAYS };
+}
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// ------------------------------------------------------------- canvas ----
+const cv = document.getElementById("floor"), ctx = cv.getContext("2d");
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const r = cv.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+  cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+  scale = Math.min(cv.width / W, cv.height / H);
+  offX = (cv.width - W * scale) / 2; offY = (cv.height - H * scale) / 2;
+  spark.resize();
+}
+addEventListener("resize", resize);
+
+// shelf contents: deterministic little totes so racks look stocked
+const stock = [];
+{ let s = 7; const rnd = () => (s = (s * 9301 + 49297) % 233280) / 233280;
+  for (let r = 0; r < RACKS; r++) for (let b = 0; b < BAYS; b++) {
+    const items = []; const n = 1 + Math.floor(rnd() * 3);
+    for (let i = 0; i < n; i++) items.push({ w: 8 + rnd() * 8, hue: [200, 30, 160, 260, 120][Math.floor(rnd() * 5)] });
+    stock.push(items);
+  } }
+
+// --------------------------------------------------------------- state ----
+const state = {
+  mode: "connecting", queue: 0, inFlight: 0, dlq: 0, completed: 0, failures: 0, dups: 0, twice: 0,
+  robots: new Map(), bayFx: new Map(), floats: [], flyers: [], belt: [], pendingBays: [],
+  tps: [], lastCompleted: null, lastSample: 0, peak: 0,
+};
+
+class Robot {
+  constructor(id, idx) {
+    this.id = id; this.idx = idx; this.label = "R" + (idx + 1);
+    this.home = { x: HOME_X, y: 150 + (idx % 8) * 62 };
+    this.lane = ((idx % 4) - 1.5) * 7;
+    this.x = this.home.x; this.y = this.home.y; this.heading = -Math.PI / 2;
+    this.steps = []; this.status = "idle"; this.carry = false; this.badge = 0; this.scan = 0;
+    this.pending = []; this.done = 0; this.fail = 0; this.healthy = true; this.trail = [];
+  }
+  get idle() { return this.steps.length === 0; }
+  update(dt, speed) {
+    if (this.scan > 0) this.scan = Math.max(0, this.scan - dt);
+    while (dt > 0 && this.steps.length) {
+      const s = this.steps[0];
+      if (s.do) { this.steps.shift(); s.do(); continue; }
+      if (s.wait !== undefined) { s.wait -= dt; if (s.wait <= 0) { dt = -s.wait; this.steps.shift(); } else dt = 0; continue; }
+      const dx = s.x - this.x, dy = s.y - this.y, d = Math.hypot(dx, dy);
+      if (d < 0.5) { this.steps.shift(); continue; }
+      const step = speed * dt;
+      const target = Math.atan2(dy, dx);
+      let dh = target - this.heading; dh = Math.atan2(Math.sin(dh), Math.cos(dh));
+      this.heading += dh * Math.min(1, dt * 14);
+      if (step >= d) { this.x = s.x; this.y = s.y; dt -= d / speed; this.steps.shift(); }
+      else { this.x += dx / d * step; this.y += dy / d * step; dt = 0; }
+    }
+    if (!reduceMotion) { this.trail.push({ x: this.x, y: this.y }); if (this.trail.length > 18) this.trail.shift(); }
+  }
+}
+function robotFor(id) {
+  if (!state.robots.has(id)) state.robots.set(id, new Robot(id, state.robots.size));
+  return state.robots.get(id);
+}
+
+// One trip: home -> aisle -> bay (scan) -> pack-out or back home.
+function planTrip(robot, { r, b, ok, badge = 0, onPick }) {
+  const ax = aisleX(r, robot.lane), by = bayPos(r, b).y;
+  const yT = Y_TOP + robot.lane, yB = Y_BOT + robot.lane, px = PACK_X + robot.lane;
+  robot.badge = badge; robot.status = "to bay";
+  const s = [
+    { x: HOME_X, y: yT }, { x: ax, y: yT }, { x: ax, y: by },
+    { do: () => { robot.status = "scanning"; robot.scan = 0.55; fx(r, b, COL.amber, 0.6); } },
+    { wait: 0.55 },
+    { do: () => { onPick && onPick(); robot.carry = ok; robot.status = ok ? "to pack-out" : "returning"; } },
+  ];
+  if (ok) s.push({ x: ax, y: yB }, { x: px, y: yB }, { x: px, y: PACK_DROP_Y + robot.idx * 4 }, { wait: 0.2 },
+    { do: () => { robot.carry = false; state.belt.push({ y: PACK_DROP_Y, v: 60 + Math.random() * 20 }); } },
+    { x: px, y: yB }, { x: HOME_X, y: yB });
+  else s.push({ x: ax, y: yT }, { x: HOME_X, y: yT });
+  s.push({ x: robot.home.x, y: robot.home.y }, { do: () => { robot.status = "idle"; robot.badge = 0; } });
+  robot.steps = s;
+}
+
+// Independent duplicate check: count any task_id seen completing more than once.
+const seenDone = new Set();
+function noteCompletion(taskId) {
+  if (seenDone.has(taskId)) state.twice++; else seenDone.add(taskId);
+  if (seenDone.size > 200000) seenDone.clear();
+}
+
+function fx(r, b, color, life = 1.2) { state.bayFx.set(r * BAYS + b, { color, life, max: life }); }
+function float(x, y, text, color) { state.floats.push({ x, y, text, color, life: 1.6 }); }
+function flyToDlq(r, b) {
+  const p = bayPos(r, b);
+  state.flyers.push({ x0: p.x, y0: p.y, x1: DLQ.x + 30 + Math.random() * 86, y1: DLQ.y + 80 + Math.random() * 40, t: 0, dur: 1.1 });
+}
+
+// ----------------------------------------------------------------- log ----
+const logEl = document.getElementById("log"), logLines = [];
+const hhmmss = (t) => new Date(t * 1000).toLocaleTimeString([], { hour12: false }) + "." + String(Math.floor((t % 1) * 1000)).padStart(3, "0");
+function log(cls, text) {
+  logLines.push(`<div class="${cls}">${text}</div>`);
+  if (logLines.length > 14) logLines.splice(0, logLines.length - 14);
+  logEl.innerHTML = logLines.join("");
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function logEvent(e, label) {
+  const rid = e.request_id ? ` req ${esc(String(e.request_id).slice(0, 8))}` : "";
+  const t = hhmmss(e.ts), who = esc(label);
+  if (e.outcome === "completed") log("ok", `${t} ${who} ✓ ${esc(e.task_id)} @${esc(e.location)} try ${e.attempt}${rid}`);
+  else if (e.outcome === "failed" && e.dead_letter_next) log("dl", `${t} ${who} ✗ ${esc(e.task_id)} try ${e.attempt} → dead-letter${rid}`);
+  else if (e.outcome === "failed") log("bad", `${t} ${who} ✗ ${esc(e.task_id)} missed, try ${e.attempt}, retry w/ backoff${rid}`);
+  else if (e.outcome === "duplicate") log("dup", `${t} ${who} ⊘ ${esc(e.task_id)} duplicate, ledger blocked${rid}`);
+}
+
+const toastEl = document.getElementById("toast");
+let toastTimer;
+function toast(html) { toastEl.innerHTML = html; toastEl.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.remove("show"), 3200); }
+
+// ---------------------------------------------------------- simulation ----
+// The same rules the real workers follow, run in the browser.
+const sim = { now: 0, speed: 1, queue: [], inProgress: new Set(), done: new Set(), seq: 0, nextAuto: 1, rate: 0.1, maxReceive: 3, backoff: 2 };
+const SKUS = ["BOX-S", "BOX-M", "TAPE-7", "LABEL-4", "MUG-02", "CABLE-C", "LAMP-11", "BOOK-88", "SOCK-3", "DRILL-1"];
+const randLoc = () => `A-${String(Math.floor(Math.random() * 40)).padStart(2, "0")}-${Math.floor(Math.random() * 7)}`;
+const randSku = () => SKUS[Math.floor(Math.random() * SKUS.length)];
+
+function simDrop(n, quiet = false) {
+  const oid = "ord-" + String(++sim.seq).padStart(4, "0"), rid = Math.random().toString(16).slice(2, 10);
+  const lines = Array.from({ length: n }, (_, i) => ({ task_id: `${oid}-${i}`, location: randLoc(), sku: randSku(), request_id: rid, receives: 0, at: sim.now }));
+  sim.queue.push(...lines);
+  if (!quiet) toast(`Order <code>${oid}</code> accepted · ${n} tasks · request <code>${rid}</code>`);
+  log("sys", `${hhmmss(Date.now() / 1000)} → order ${oid} accepted, ${n} tasks, req ${rid}`);
+  if (Math.random() < 0.3) {  // a client retry: the same order sent again (same task IDs)
+    const at = sim.now + 3;
+    sim.queue.push(...lines.map((l) => ({ ...l, receives: 0, at, resend: true })));
+  }
+}
+
+function simAssign(robot) {
+  for (let i = 0; i < Math.min(sim.queue.length, 80); i++) {
+    const t = sim.queue[i];
+    if (t.at > sim.now) continue;
+    sim.queue.splice(i, 1); i--;
+    const e = { ts: Date.now() / 1000, task_id: t.task_id, location: t.location, request_id: t.request_id, attempt: t.receives + 1 };
+    if (sim.done.has(t.task_id)) {           // ledger: already DONE -> drop the duplicate
+      state.dups++; float(INBOUND.x + INBOUND.w / 2, INBOUND.y + 560, "DUPLICATE · LEDGER BLOCKED", COL.violet);
+      logEvent({ ...e, outcome: "duplicate" }, robot.label); continue;
+    }
+    if (sim.inProgress.has(t.task_id)) { t.at = sim.now + 2; sim.queue.push(t); continue; }  // held by another robot
+    t.receives++;
+    sim.inProgress.add(t.task_id);
+    const { r, b } = locToBay(t.location), ok = Math.random() >= sim.rate;
+    planTrip(robot, { r, b, ok, onPick: () => {
+      sim.inProgress.delete(t.task_id);
+      if (ok) {
+        sim.done.add(t.task_id); noteCompletion(t.task_id); state.completed++; robot.done++; fx(r, b, COL.green);
+        logEvent({ ...e, ts: Date.now() / 1000, outcome: "completed" }, robot.label);
+      } else {
+        state.failures++; robot.fail++; fx(r, b, COL.red);
+        const final = t.receives >= sim.maxReceive;
+        float(bayPos(r, b).x, bayPos(r, b).y - 18, final ? "MISS · DEAD-LETTER" : "MISS · RETRY", COL.red);
+        logEvent({ ...e, ts: Date.now() / 1000, outcome: "failed", dead_letter_next: final }, robot.label);
+        if (final) { flyToDlq(r, b); setTimeout(() => state.dlq++, 1000); }
+        else { t.at = sim.now + sim.backoff * 2 ** (t.receives - 1); sim.queue.push(t); }
+      }
+    } });
+    return;
+  }
+}
+
+function simTick(dt) {
+  sim.now += dt;
+  if (sim.now >= sim.nextAuto) { if (sim.queue.length < 30) simDrop(4 + Math.floor(Math.random() * 9), true); sim.nextAuto = sim.now + 6; }
+  for (const rb of state.robots.values()) if (rb.idle) simAssign(rb);
+  state.queue = sim.queue.filter((t) => t.at <= sim.now).length;
+  state.inFlight = sim.inProgress.size + sim.queue.length - state.queue;
+  state.pendingBays = sim.queue.slice(0, 24).map((t) => locToBay(t.location));
+}
+
+function startSim() {
+  state.mode = "sim"; setMode();
+  state.robots.clear();
+  for (let i = 0; i < 5; i++) { const rb = robotFor("robot-" + (i + 1)); rb.label = "R" + (i + 1); }
+  document.getElementById("banner").classList.add("show"); resize();
+  document.getElementById("speed").hidden = false;
+  document.getElementById("note").textContent = "Counters are exact for this simulation. Robots move at walking pace so every pick is visible.";
+  simDrop(12, true);
+  log("sys", `${hhmmss(Date.now() / 1000)} simulation started (5 robots, 10% miss rate)`);
+}
+
+// ---------------------------------------------------------------- live ----
+const live = { since: Date.now() / 1000 - 5, fails: 0, labels: new Map() };
+
+async function poll() {
+  try {
+    const r = await fetch(`/api/state?since=${live.since}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    if (s.mode !== "live") throw new Error("not live");
+    live.fails = 0;
+    if (state.mode !== "live") { state.mode = "live"; setMode(); document.getElementById("note").textContent =
+      "Counters are exact (SQS + worker totals since start). Robots replay a sample of real events; ×N marks one trip standing for N picks."; }
+    onLive(s);
+  } catch (e) {
+    live.fails++;
+    if (state.mode === "connecting" && live.fails >= 2) startSim();
+    else if (state.mode === "live" && live.fails >= 3) { state.mode = "reconnecting"; setMode(); }
+  }
+  if (state.mode !== "sim") setTimeout(poll, 1000);
+}
+
+function onLive(s) {
+  state.queue = s.queue.visible; state.inFlight = s.queue.in_flight; state.dlq = s.dlq;
+  const t = s.totals || {};
+  state.completed = t.TasksCompleted || 0; state.failures = t.TaskFailures || 0; state.dups = t.DuplicateDeliveries || 0;
+  // Throughput from the server's own timestamps on consecutive snapshots: replies can arrive
+  // late and in clumps under load, so the browser's clock would over- or under-count.
+  // (Worker totals are lifetime counts, so the first snapshot is only a baseline.)
+  if (live.prev && s.ts > live.prev.ts) pushTps((state.completed - live.prev.completed) / (s.ts - live.prev.ts));
+  live.prev = { ts: s.ts, completed: state.completed };
+  for (const w of s.workers) {
+    const rb = robotFor(w.worker_id);
+    rb.healthy = !!w.healthy; rb.done = (w.totals || {}).TasksCompleted || 0; rb.fail = (w.totals || {}).TaskFailures || 0;
+  }
+  for (const e of s.events) {
+    if (e.ts > live.since) live.since = e.ts;
+    if (e.outcome === "completed") noteCompletion(e.task_id);
+    const rb = robotFor(e.worker_id);
+    rb.pending.push(e);
+    if (rb.pending.length > 3000) rb.pending.splice(0, rb.pending.length - 3000);
+  }
+  const shown = s.events.slice(-6);
+  for (const e of shown) logEvent(e, robotFor(e.worker_id).label);
+}
+
+function liveTick() {
+  for (const rb of state.robots.values()) {
+    if (!rb.idle || !rb.pending.length) continue;
+    const take = rb.pending.length > 2 ? Math.min(rb.pending.length, 60) : 1;
+    const batch = rb.pending.splice(0, take);
+    let flashes = 0, dl = 0;
+    for (const e of batch) {
+      const { r, b } = locToBay(e.location);
+      if (flashes++ < 14) fx(r, b, e.outcome === "completed" ? COL.green : e.outcome === "failed" ? COL.red : COL.violet);
+      if (e.outcome === "failed" && e.dead_letter_next && dl++ < 3) flyToDlq(r, b);
+    }
+    const nonDup = batch.filter((e) => e.outcome !== "duplicate");
+    if (batch.length !== nonDup.length) float(INBOUND.x + INBOUND.w / 2, INBOUND.y + 560, `${batch.length - nonDup.length} DUPLICATE${batch.length - nonDup.length > 1 ? "S" : ""} BLOCKED`, COL.violet);
+    if (!nonDup.length) continue;
+    const rep = nonDup.find((e) => e.outcome === "completed") || nonDup[0];
+    const { r, b } = locToBay(rep.location), ok = rep.outcome === "completed";
+    planTrip(rb, { r, b, ok, badge: nonDup.length > 1 ? nonDup.length : 0, onPick: () => {
+      if (!ok) float(bayPos(r, b).x, bayPos(r, b).y - 18, rep.dead_letter_next ? "MISS · DEAD-LETTER" : "MISS · RETRY", COL.red);
+    } });
+  }
+}
+
+// ------------------------------------------------------------ controls ----
+function setMode() {
+  const el = document.getElementById("mode"), label = el.querySelector("span");
+  el.className = "pill " + ({ live: "live", sim: "sim", reconnecting: "warn" }[state.mode] || "");
+  label.textContent = { live: "LIVE · SQS", sim: "SIMULATION", reconnecting: "RECONNECTING", connecting: "CONNECTING" }[state.mode];
+}
+document.getElementById("banner-x").onclick = () => { document.getElementById("banner").classList.remove("show"); resize(); };
+document.querySelectorAll("#speed button").forEach((btn) => btn.onclick = () => {
+  sim.speed = +btn.dataset.speed;
+  document.querySelectorAll("#speed button").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+});
+document.getElementById("drop").onclick = async () => {
+  const n = +document.getElementById("size").value;
+  if (state.mode === "sim") return simDrop(n);
+  const lines = Array.from({ length: n }, () => ({ sku: randSku(), qty: 1 + Math.floor(Math.random() * 3), location: randLoc() }));
+  try {
+    const r = await fetch("/orders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ lines }) });
+    const body = await r.json(), rid = r.headers.get("x-request-id") || "";
+    if (!r.ok) throw new Error(body.detail || r.status);
+    toast(`Order <code>${esc(body.order_id)}</code> accepted · ${body.task_ids.length} tasks · request <code>${esc(rid)}</code>`);
+    log("sys", `${hhmmss(Date.now() / 1000)} → order ${esc(body.order_id)} accepted, ${body.task_ids.length} tasks, req ${esc(rid.slice(0, 8))}`);
+  } catch (e) { toast(`Order failed: ${esc(e.message)}`); }
+};
+
+// ------------------------------------------------------------- drawing ----
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function label(text, x, y, color = COL.dim, size = 11, align = "left", weight = 600) {
+  ctx.font = `${weight} ${size}px ui-monospace, Consolas, monospace`; ctx.fillStyle = color; ctx.textAlign = align; ctx.fillText(text, x, y);
+}
+function hazard(x, y, w, h) {
+  ctx.save(); rr(x, y, w, h, 3); ctx.clip();
+  ctx.fillStyle = "#1a1405"; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "#ffb02033"; ctx.lineWidth = 6;
+  for (let i = -h; i < w + h; i += 16) { ctx.beginPath(); ctx.moveTo(x + i, y + h); ctx.lineTo(x + i + h, y); ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawFloor(t) {
+  ctx.fillStyle = COL.floor; rr(8, 8, W - 16, H - 16, 18); ctx.fill();
+  ctx.strokeStyle = COL.grid; ctx.lineWidth = 1;
+  for (let x = 30; x < W; x += 30) { ctx.beginPath(); ctx.moveTo(x, 12); ctx.lineTo(x, H - 12); ctx.stroke(); }
+  for (let y = 30; y < H; y += 30) { ctx.beginPath(); ctx.moveTo(12, y); ctx.lineTo(W - 12, y); ctx.stroke(); }
+  // travel lanes
+  ctx.setLineDash([10, 12]); ctx.lineDashOffset = -t * 20; ctx.strokeStyle = "#ffb02022"; ctx.lineWidth = 2;
+  for (const y of [Y_TOP, Y_BOT]) { ctx.beginPath(); ctx.moveTo(HOME_X, y); ctx.lineTo(PACK_X, y); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(HOME_X, Y_TOP); ctx.lineTo(HOME_X, Y_BOT); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(PACK_X, Y_TOP); ctx.lineTo(PACK_X, Y_BOT); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawRacks(t) {
+  const pend = new Set(state.pendingBays.map((p) => p.r * BAYS + p.b));
+  for (let r = 0; r < RACKS; r++) {
+    const x = RACK_X0 + r * RACK_DX;
+    ctx.fillStyle = "#0006"; rr(x + 4, RACK_Y0 + 6, RACK_W, RACK_H, 6); ctx.fill();
+    ctx.fillStyle = COL.rack; rr(x, RACK_Y0, RACK_W, RACK_H, 6); ctx.fill();
+    ctx.strokeStyle = COL.rackEdge; ctx.lineWidth = 1.5; ctx.stroke();
+    label(`RACK ${String(r + 1).padStart(2, "0")}`, x + RACK_W / 2, RACK_Y0 - 12, COL.dim, 10, "center");
+    for (let b = 0; b < BAYS; b++) {
+      const by = RACK_Y0 + b * RACK_H / BAYS, bh = RACK_H / BAYS, key = r * BAYS + b;
+      ctx.fillStyle = COL.bay; rr(x + 4, by + 4, RACK_W - 8, bh - 8, 3); ctx.fill();
+      let ix = x + 7;
+      for (const it of stock[key]) { ctx.fillStyle = `hsla(${it.hue},35%,38%,.55)`; ctx.fillRect(ix, by + bh - 20, Math.min(it.w, x + RACK_W - 7 - ix), 12); ix += it.w + 2; if (ix > x + RACK_W - 9) break; }
+      if (pend.has(key)) { ctx.strokeStyle = `rgba(255,176,32,${0.35 + 0.25 * Math.sin(t * 5 + key)})`; ctx.lineWidth = 1.5; rr(x + 3, by + 3, RACK_W - 6, bh - 6, 3); ctx.stroke(); }
+      const f = state.bayFx.get(key);
+      if (f) {
+        const a = Math.max(0, f.life / f.max);
+        ctx.save(); ctx.shadowColor = f.color; ctx.shadowBlur = 18 * a;
+        ctx.fillStyle = f.color + Math.round(a * 140).toString(16).padStart(2, "0");
+        rr(x + 3, by + 3, RACK_W - 6, bh - 6, 3); ctx.fill(); ctx.restore();
+      }
+    }
+  }
+}
+
+function drawInbound(t) {
+  const z = INBOUND;
+  ctx.fillStyle = "#0b1117"; rr(z.x, z.y, z.w, z.h, 12); ctx.fill(); ctx.strokeStyle = "#ffb02040"; ctx.lineWidth = 1.5; ctx.stroke();
+  hazard(z.x + z.w + 6, z.y, 8, z.h);
+  label("INBOUND", z.x + 14, z.y + 24, COL.amber, 11);
+  label("SQS · pick-tasks", z.x + 14, z.y + 40, COL.dim, 10, "left", 500);
+  label(state.queue.toLocaleString(), z.x + 14, z.y + 80, COL.text, 30, "left", 700);
+  label(`${state.inFlight.toLocaleString()} in flight / backoff`, z.x + 14, z.y + 100, COL.dim, 10, "left", 500);
+  // crate stack: one crate per queued task, up to 48
+  const cols = 4, cw = 30, ch = 20, gap = 5, n = Math.min(state.queue, 48);
+  const baseY = z.y + 520;
+  for (let i = 0; i < n; i++) {
+    const c = i % cols, row = Math.floor(i / cols);
+    const x = z.x + 16 + c * (cw + gap), y = baseY - row * (ch + gap);
+    ctx.fillStyle = "#3a2a0e"; rr(x, y, cw, ch, 3); ctx.fill();
+    ctx.strokeStyle = "#ffb020aa"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.strokeStyle = "#ffb02055"; ctx.beginPath(); ctx.moveTo(x + cw / 2, y + 2); ctx.lineTo(x + cw / 2, y + ch - 2); ctx.stroke();
+  }
+  if (state.queue > 48) label(`+${(state.queue - 48).toLocaleString()} more`, z.x + z.w / 2, baseY - 12 * (ch + gap) - 4, COL.amber, 11, "center");
+  if (state.queue === 0) label("queue empty", z.x + z.w / 2, baseY + 14, COL.faint, 10, "center", 500);
+  label("ledger gate", z.x + z.w / 2, z.y + 600, COL.violet, 10, "center", 600);
+  ctx.strokeStyle = "#a690ff55"; ctx.setLineDash([4, 4]); ctx.beginPath(); ctx.moveTo(z.x + 12, z.y + 584); ctx.lineTo(z.x + z.w - 12, z.y + 584); ctx.stroke(); ctx.setLineDash([]);
+  // robot charging bays
+  for (const rb of state.robots.values()) { ctx.strokeStyle = "#35e0d222"; ctx.lineWidth = 1; rr(rb.home.x - 19, rb.home.y - 19, 38, 38, 8); ctx.stroke(); }
+}
+
+function drawPack(t, dt) {
+  const z = PACK;
+  ctx.fillStyle = "#0b1117"; rr(z.x, z.y, z.w, z.h, 12); ctx.fill(); ctx.strokeStyle = "#3ddc8440"; ctx.lineWidth = 1.5; ctx.stroke();
+  label("PACK-OUT", z.x + 14, z.y + 24, COL.green, 11);
+  label("completed", z.x + 14, z.y + 40, COL.dim, 10, "left", 500);
+  label(state.completed.toLocaleString(), z.x + 14, z.y + 80, COL.text, 28, "left", 700);
+  // conveyor
+  const bx = z.x + 46, bw = 54, top = z.y + 104, bot = z.y + z.h - 16;
+  ctx.fillStyle = "#121a22"; rr(bx, top, bw, bot - top, 6); ctx.fill(); ctx.strokeStyle = COL.rackEdge; ctx.stroke();
+  ctx.strokeStyle = "#3ddc8426"; ctx.lineWidth = 2;
+  const off = (t * 40) % 22;
+  for (let y = top + off; y < bot - 6; y += 22) { ctx.beginPath(); ctx.moveTo(bx + 12, y); ctx.lineTo(bx + bw / 2, y + 8); ctx.lineTo(bx + bw - 12, y); ctx.stroke(); }
+  for (const box of state.belt) box.y += box.v * dt;
+  state.belt = state.belt.filter((b) => b.y < bot - 20);
+  for (const box of state.belt) { const y = Math.max(top + 4, box.y); ctx.fillStyle = "#2c6b47"; rr(bx + 13, y, bw - 26, 18, 3); ctx.fill(); ctx.strokeStyle = COL.green; ctx.lineWidth = 1; ctx.stroke(); }
+  hazard(z.x - 14, z.y, 8, z.h);
+}
+
+function drawDlq(t) {
+  const z = DLQ;
+  ctx.fillStyle = "#1a0b0f"; rr(z.x, z.y, z.w, z.h, 12); ctx.fill(); ctx.strokeStyle = "#ff4d5e70"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.save(); rr(z.x, z.y, z.w, z.h, 12); ctx.clip(); ctx.strokeStyle = "#ff4d5e14"; ctx.lineWidth = 8;
+  for (let i = -z.h; i < z.w; i += 18) { ctx.beginPath(); ctx.moveTo(z.x + i, z.y + z.h); ctx.lineTo(z.x + i + z.h, z.y); ctx.stroke(); }
+  ctx.restore();
+  label("DEAD-LETTER", z.x + 14, z.y + 24, COL.red, 11);
+  label("after 3 receives", z.x + 14, z.y + 40, "#b9737b", 10, "left", 500);
+  label(state.dlq.toLocaleString(), z.x + 14, z.y + 80, "#ffd0d5", 28, "left", 700);
+  const n = Math.min(state.dlq, 12);
+  for (let i = 0; i < n; i++) { ctx.fillStyle = "#5a1a24"; rr(z.x + 14 + (i % 6) * 21, z.y + 126 - Math.floor(i / 6) * 15, 18, 12, 2); ctx.fill(); ctx.strokeStyle = "#ff4d5e"; ctx.lineWidth = 1; ctx.stroke(); }
+}
+
+function drawRobot(rb, t) {
+  if (rb.trail.length > 2 && !rb.idle) {
+    ctx.strokeStyle = rb.carry ? "#3ddc8433" : "#35e0d22a"; ctx.lineWidth = 6; ctx.lineCap = "round"; ctx.beginPath();
+    rb.trail.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))); ctx.stroke();
+  }
+  const statusColor = !rb.healthy ? COL.red : rb.status === "scanning" ? COL.amber : rb.carry ? COL.green : rb.idle ? "#35e0d299" : COL.cyan;
+  ctx.save(); ctx.translate(rb.x, rb.y);
+  ctx.fillStyle = "#0008"; ctx.beginPath(); ctx.ellipse(3, 5, 17, 15, 0, 0, Math.PI * 2); ctx.fill();
+  if (rb.scan > 0) {  // scanner cone toward the rack (left)
+    ctx.fillStyle = `rgba(255,176,32,${0.25 + 0.2 * Math.sin(t * 30)})`;
+    ctx.beginPath(); ctx.moveTo(-6, 0); ctx.lineTo(-46, -14); ctx.lineTo(-46, 14); ctx.closePath(); ctx.fill();
+  }
+  ctx.rotate(rb.heading + Math.PI / 2);
+  ctx.shadowColor = statusColor; ctx.shadowBlur = 14;
+  ctx.fillStyle = "#1c2733"; rr(-15, -15, 30, 30, 8); ctx.fill();
+  ctx.shadowBlur = 0; ctx.strokeStyle = statusColor; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#0c1218"; ctx.fillRect(-15, -6, 3, 12); ctx.fillRect(12, -6, 3, 12);   // wheels
+  ctx.fillStyle = statusColor; ctx.beginPath(); ctx.arc(0, -9, 3, 0, Math.PI * 2); ctx.fill();  // heading LED
+  if (rb.carry) { ctx.fillStyle = "#2c6b47"; rr(-9, -4, 18, 14, 2); ctx.fill(); ctx.strokeStyle = COL.green; ctx.lineWidth = 1.2; ctx.stroke(); }
+  ctx.restore();
+  label(rb.label, rb.x, rb.y - 22, COL.text, 10, "center", 700);
+  if (rb.badge > 1) {
+    const txt = "×" + rb.badge; ctx.font = "700 10px ui-monospace, monospace"; const w = ctx.measureText(txt).width + 10;
+    ctx.fillStyle = COL.amber; rr(rb.x + 12, rb.y - 30, w, 15, 7); ctx.fill(); label(txt, rb.x + 12 + w / 2, rb.y - 19, "#1b1300", 10, "center", 800);
+  }
+}
+
+function drawFx(dt) {
+  for (const f of state.floats) {
+    f.life -= dt; f.y -= 22 * dt;
+    ctx.globalAlpha = Math.max(0, Math.min(1, f.life)); label(f.text, f.x, f.y, f.color, 11, "center", 800); ctx.globalAlpha = 1;
+  }
+  state.floats = state.floats.filter((f) => f.life > 0);
+  for (const c of state.flyers) {
+    c.t += dt; const k = Math.min(1, c.t / c.dur), e = k * k * (3 - 2 * k);
+    const x = c.x0 + (c.x1 - c.x0) * e, y = c.y0 + (c.y1 - c.y0) * e - Math.sin(Math.PI * k) * 120;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(k * 6); ctx.shadowColor = COL.red; ctx.shadowBlur = 12;
+    ctx.fillStyle = "#5a1a24"; rr(-9, -6, 18, 12, 2); ctx.fill(); ctx.strokeStyle = COL.red; ctx.lineWidth = 1.2; ctx.stroke(); ctx.restore();
+  }
+  state.flyers = state.flyers.filter((c) => c.t < c.dur);
+  for (const [k, f] of state.bayFx) { f.life -= dt; if (f.life <= 0) state.bayFx.delete(k); }
+}
+
+// ----------------------------------------------------------- sidebar -----
+const $ = (id) => document.getElementById(id);
+const spark = {
+  cv: $("spark"),
+  resize() { const r = this.cv.getBoundingClientRect(), d = Math.min(devicePixelRatio || 1, 2); this.cv.width = r.width * d; this.cv.height = r.height * d; },
+  draw(values) {
+    const c = this.cv.getContext("2d"), w = this.cv.width, h = this.cv.height; c.clearRect(0, 0, w, h);
+    const max = Math.max(1, ...values), n = 60, step = w / (n - 1);
+    c.strokeStyle = "#1e2a36"; c.lineWidth = 1; for (let i = 1; i < 4; i++) { c.beginPath(); c.moveTo(0, h * i / 4); c.lineTo(w, h * i / 4); c.stroke(); }
+    if (values.length < 2) return;
+    const pts = values.slice(-n).map((v, i, a) => [w - (a.length - 1 - i) * step, h - 4 - (v / max) * (h - 10)]);
+    const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, "#3ddc8455"); g.addColorStop(1, "#3ddc8400");
+    c.beginPath(); c.moveTo(pts[0][0], h); pts.forEach((p) => c.lineTo(p[0], p[1])); c.lineTo(pts[pts.length - 1][0], h); c.fillStyle = g; c.fill();
+    c.beginPath(); pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]))); c.strokeStyle = "#3ddc84"; c.lineWidth = 2 * (devicePixelRatio > 1 ? 1.5 : 1); c.stroke();
+  },
+};
+function sampleThroughput(now) {   // simulation only; live mode uses server timestamps
+  if (state.mode !== "sim") return;
+  if (state.lastCompleted === null) { state.lastCompleted = state.completed; state.lastSample = now; return; }
+  const dt = now - state.lastSample; if (dt < 1) return;
+  pushTps((state.completed - state.lastCompleted) / dt);
+  state.lastCompleted = state.completed; state.lastSample = now;
+}
+function pushTps(value) {
+  const tps = Math.max(0, value);
+  state.tps.push(tps); if (state.tps.length > 60) state.tps.shift();
+  state.peak = Math.max(state.peak, tps);
+  $("k-tps").textContent = `${tps.toFixed(tps < 10 ? 1 : 0)} tasks/s`;
+  $("k-peak").textContent = `peak ${state.peak.toFixed(state.peak < 10 ? 1 : 0)}/s`;
+  spark.draw(state.tps);
+}
+function renderSidebar() {
+  $("clock").textContent = new Date().toLocaleTimeString([], { hour12: false });
+  $("k-queue").textContent = state.queue.toLocaleString();
+  $("k-inflight").textContent = `${state.inFlight.toLocaleString()} in flight / backoff`;
+  $("k-done").textContent = state.completed.toLocaleString();
+  $("k-fail").textContent = state.failures.toLocaleString();
+  const attempts = state.completed + state.failures;
+  $("k-rate").textContent = `${attempts ? (100 * state.failures / attempts).toFixed(1) : "0.0"}% of attempts`;
+  $("k-dlq").textContent = state.dlq.toLocaleString();
+  $("k-dup").textContent = state.dups.toLocaleString();
+  $("k-twice").textContent = state.twice.toLocaleString();
+  const bots = [...state.robots.values()];
+  $("roster").innerHTML = bots.length ? bots.map((rb) => `
+    <div class="bot"><span class="dot ${rb.healthy ? "" : "bad"}"></span>
+      <span class="name">${esc(rb.label)}<small>${esc(rb.id)} · ${esc(rb.healthy ? rb.status : "unhealthy")}</small></span>
+      <span class="n">${rb.done.toLocaleString()}</span><span class="f">${rb.fail.toLocaleString()}</span></div>`).join("")
+    : `<div class="empty">No robots reachable.</div>`;
+}
+
+// ---------------------------------------------------------------- loop ----
+let last = performance.now(), sidebarAt = 0;
+function frame(now) {
+  // Up to 0.25 s per frame (a hidden tab must not cause a jump), simulated in fixed
+  // 50 ms sub-steps so slow or throttled machines keep correct time.
+  const realDt = Math.min(0.25, (now - last) / 1000); last = now;
+  const t = now / 1000;
+  const dt = state.mode === "sim" ? realDt * sim.speed : realDt;
+  const busy = [...state.robots.values()].reduce((a, r) => a + r.pending.length, 0);
+  const speed = state.mode === "sim" ? 240 : busy > 20 ? 620 : 380;
+  for (let left = dt; left > 1e-6; left -= 0.05) {
+    const step = Math.min(0.05, left);
+    if (state.mode === "sim") simTick(step); else liveTick();
+    for (const rb of state.robots.values()) rb.update(step, speed);
+  }
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  drawFloor(t); drawRacks(t); drawInbound(t); drawPack(t, dt); drawDlq(t);
+  for (const rb of state.robots.values()) drawRobot(rb, t);
+  drawFx(dt);
+
+  if (t - sidebarAt > 0.25) { renderSidebar(); sidebarAt = t; }
+  sampleThroughput(t);
+  requestAnimationFrame(frame);
+}
+
+resize(); setMode();
+if (new URLSearchParams(location.search).has("demo") || location.protocol === "file:") startSim(); else poll();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

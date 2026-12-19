@@ -1,7 +1,7 @@
 """Load test: push N pick tasks through the running system and reconcile.
 
-    python -m loadtest.run --tasks 10000 --order-url http://localhost:8000 \
-        --worker-urls http://localhost:8001,http://localhost:8002,http://localhost:8003
+    python -m loadtest.run --tasks 10000 --order-url http://127.0.0.1:8000 \
+        --worker-urls http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003
 
 Reconciles three independent sources at the end:
   * the ledger (DynamoDB): which tasks are DONE / FAILED
@@ -62,8 +62,8 @@ def main() -> None:
     ap.add_argument("--lines-per-order", type=int, default=100)
     ap.add_argument("--resend-fraction", type=float, default=0.05,
                     help="fraction of orders POSTed twice, simulating client retries")
-    ap.add_argument("--order-url", default="http://localhost:8000")
-    ap.add_argument("--worker-urls", default="http://localhost:8001,http://localhost:8002,http://localhost:8003")
+    ap.add_argument("--order-url", default="http://127.0.0.1:8000")
+    ap.add_argument("--worker-urls", default="http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003")
     ap.add_argument("--failure-rate", type=float, default=float(os.environ.get("FAILURE_RATE", "0.1")),
                     help="the rate workers were started with; used only for the expected-DLQ estimate")
     ap.add_argument("--timeout-s", type=int, default=900)

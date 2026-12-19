@@ -11,17 +11,21 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from . import floor
 from .aws import client, queue_url
 from .config import Settings, get_settings
 from .logs import new_request_id, request_id_var, setup_logging
 from .metrics import Metrics
 
 log = logging.getLogger("order_service")
+STATIC = Path(__file__).parent / "static"
 
 
 class OrderLine(BaseModel):
@@ -88,6 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         setup_logging("order-service")
         app.state.sqs = client("sqs", s)
         app.state.queue_url = queue_url(app.state.sqs, s.task_queue)
+        app.state.dlq_url = queue_url(app.state.sqs, s.dlq)
         app.state.metrics = Metrics(client("cloudwatch", s), s.metrics_namespace, s.metrics_flush_s, s.metrics_enabled)
         app.state.metrics.start()
         log.info("order service started", extra={"queue_url": app.state.queue_url})
@@ -104,13 +109,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             response = await call_next(request)
             response.headers["x-request-id"] = rid
-            if request.url.path not in ("/health", "/ready"):  # keep probe noise out of logs
+            if request.url.path not in ("/health", "/ready", "/api/state", "/"):  # keep polling noise out
                 log.info("request", extra={"method": request.method, "path": request.url.path,
                                            "status": response.status_code,
                                            "duration_ms": round((time.perf_counter() - start) * 1000, 1)})
             return response
         finally:
             request_id_var.reset(token)
+
+    @app.get("/", include_in_schema=False)
+    def floor_ui():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/state")
+    async def state(since: float = 0.0):
+        """Live snapshot for the floor UI: queue depth, DLQ, robots, recent outcomes."""
+        return await run_in_threadpool(floor.snapshot, app.state.sqs, app.state.queue_url,
+                                       app.state.dlq_url, since)
 
     @app.get("/health")
     def health():

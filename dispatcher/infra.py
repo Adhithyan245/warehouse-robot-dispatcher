@@ -19,6 +19,9 @@ from botocore.exceptions import ClientError
 from .aws import client
 from .config import Settings, get_settings
 
+# boto3 table waiters poll every 20 s by default; a local table is ready in well under 1 s.
+FAST_WAIT = {"Delay": 1, "MaxAttempts": 120}
+
 
 def create_queues(s: Settings) -> dict[str, str]:
     sqs = client("sqs", s)
@@ -57,7 +60,7 @@ def create_ledger(s: Settings) -> None:
     except ClientError as e:
         if e.response["Error"]["Code"] != "ResourceInUseException":
             raise
-    ddb.get_waiter("table_exists").wait(TableName=s.ledger_table)
+    ddb.get_waiter("table_exists").wait(TableName=s.ledger_table, WaiterConfig=FAST_WAIT)
 
 
 def dashboard_body(s: Settings) -> dict:
@@ -126,7 +129,7 @@ def down(s: Settings) -> None:
             print(f"queue {name} not found")
     try:
         ddb.delete_table(TableName=s.ledger_table)
-        ddb.get_waiter("table_not_exists").wait(TableName=s.ledger_table)
+        ddb.get_waiter("table_not_exists").wait(TableName=s.ledger_table, WaiterConfig=FAST_WAIT)
         print(f"deleted table {s.ledger_table}")
     except ClientError:
         print(f"table {s.ledger_table} not found")
@@ -151,7 +154,7 @@ def purge(s: Settings) -> None:
     for name in (s.task_queue, s.dlq):
         sqs.purge_queue(QueueUrl=sqs.get_queue_url(QueueName=name)["QueueUrl"])
     ddb.delete_table(TableName=s.ledger_table)
-    ddb.get_waiter("table_not_exists").wait(TableName=s.ledger_table)
+    ddb.get_waiter("table_not_exists").wait(TableName=s.ledger_table, WaiterConfig=FAST_WAIT)
     create_ledger(s)
     time.sleep(1)
 

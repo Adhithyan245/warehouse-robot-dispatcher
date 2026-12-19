@@ -3,32 +3,32 @@
   "duplicate_messages_injected": 500,
   "workers": 3,
   "worker_failure_rate_configured": 0.1,
-  "tasks_completed": 9991,
-  "tasks_failed_to_dlq": 9,
+  "tasks_completed": 9990,
+  "tasks_failed_to_dlq": 10,
   "tasks_dlq_expected": 10.0,
-  "dlq_messages_total": 9,
+  "dlq_messages_total": 10,
   "dlq_messages_for_tasks_done_elsewhere": 0,
   "tasks_unaccounted": 0,
   "duplicate_completions": 0,
   "duplicate_deliveries_suppressed": 500,
   "worker_completions_match_ledger": true,
-  "pick_failures": 1078,
-  "observed_failure_rate": 0.0974,
+  "pick_failures": 1142,
+  "observed_failure_rate": 0.1026,
   "attempts_histogram": {
-    "1": 9020,
-    "2": 891,
-    "3": 89
+    "1": 8969,
+    "2": 930,
+    "3": 101
   },
   "ledger_status_counts": {
-    "DONE": 9991,
-    "FAILED": 9
+    "DONE": 9990,
+    "FAILED": 10
   },
   "completions_per_worker": {
-    "http://localhost:8001": 3312,
-    "http://localhost:8002": 3336,
-    "http://localhost:8003": 3343
+    "http://127.0.0.1:8001": 3317,
+    "http://127.0.0.1:8002": 3370,
+    "http://127.0.0.1:8003": 3303
   },
-  "submit_seconds": 29.2,
-  "end_to_end_seconds": 33.7,
-  "throughput_tasks_per_s": 296.4
+  "submit_seconds": 6.5,
+  "end_to_end_seconds": 33.3,
+  "throughput_tasks_per_s": 299.7
 }
