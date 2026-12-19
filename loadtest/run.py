@@ -9,6 +9,12 @@ Reconciles three independent sources at the end:
   * each worker's own in-memory list of tasks it completed (/completed)
 Duplicates are counted from the workers' lists, not from the ledger, so the
 check does not trust the mechanism it is checking.
+
+Inside Kubernetes, pass --worker-dns with the headless Service name instead of
+--worker-urls; it is resolved again at the end, so a worker replaced mid-run
+(the chaos test) is still read. A worker that died takes its in-memory list
+with it: it is reported under workers_lost, and the duplicate count then
+covers only the surviving workers' lists.
 """
 from __future__ import annotations
 
@@ -25,6 +31,7 @@ from pathlib import Path
 from dispatcher import infra
 from dispatcher.aws import client
 from dispatcher.config import get_settings
+from dispatcher.floor import resolve_workers
 from dispatcher.ledger import DONE, Ledger
 
 
@@ -64,6 +71,8 @@ def main() -> None:
                     help="fraction of orders POSTed twice, simulating client retries")
     ap.add_argument("--order-url", default="http://127.0.0.1:8000")
     ap.add_argument("--worker-urls", default="http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003")
+    ap.add_argument("--worker-dns", default="",
+                    help="resolve workers from this name (headless k8s Service) instead of --worker-urls")
     ap.add_argument("--failure-rate", type=float, default=float(os.environ.get("FAILURE_RATE", "0.1")),
                     help="the rate workers were started with; used only for the expected-DLQ estimate")
     ap.add_argument("--timeout-s", type=int, default=900)
@@ -75,7 +84,14 @@ def main() -> None:
     sqs = client("sqs", s)
     task_url, dlq_url = sqs.get_queue_url(QueueName=s.task_queue)["QueueUrl"], sqs.get_queue_url(QueueName=s.dlq)["QueueUrl"]
     ledger = Ledger(client("dynamodb", s), s.ledger_table)
-    workers = [u.strip() for u in args.worker_urls.split(",") if u.strip()]
+
+    def find_workers() -> list[str]:
+        if args.worker_dns:
+            return resolve_workers(args.worker_dns)
+        return [u.strip() for u in args.worker_urls.split(",") if u.strip()]
+
+    workers = find_workers()
+    assert workers, "no workers found"
 
     if not args.no_reset:
         print("resetting queues and ledger ...")
@@ -85,8 +101,12 @@ def main() -> None:
         h = http_json(f"{w}/health")
         assert h["status"] == "ok", f"{w} unhealthy: {h}"
     # Workers may have run before: snapshot their lifetime counters and report only this run's delta.
-    baseline = {w: len(http_json(f"{w}/completed")["task_ids"]) for w in workers}
-    stats_before = {w: Counter(http_json(f"{w}/stats")["totals"]) for w in workers}
+    # Keyed by worker_id (the pod name in k8s), not URL: a replacement pod may reuse an IP.
+    baseline, stats_before = {}, {}
+    for w in workers:
+        c = http_json(f"{w}/completed")
+        baseline[c["worker_id"]] = len(c["task_ids"])
+        stats_before[c["worker_id"]] = Counter(http_json(f"{w}/stats")["totals"])
 
     n_orders = math.ceil(args.tasks / args.lines_per_order)
     run_id = time.strftime("%H%M%S")
@@ -133,14 +153,22 @@ def main() -> None:
     dlq_stray = [t for t in dlq_ids if t in done_ids]         # extra copy of a task done elsewhere
     unaccounted = expected_ids - done_ids - dlq_failed
 
-    per_worker, all_completions = {}, []
-    for w in workers:
-        ids = http_json(f"{w}/completed")["task_ids"][baseline[w]:]
-        per_worker[w] = len(ids)
+    # Read every worker alive now: the starting set plus any replacement pods.
+    per_worker, all_completions, stats = {}, [], []
+    for w in dict.fromkeys(workers + find_workers()):
+        try:
+            c = http_json(f"{w}/completed", timeout=10)
+            totals = Counter(http_json(f"{w}/stats", timeout=10)["totals"])
+        except OSError:  # gone (killed pod): its list went with it
+            continue
+        wid = c["worker_id"]
+        ids = c["task_ids"][baseline.get(wid, 0):]
+        stats.append(totals - stats_before.get(wid, Counter()))
+        per_worker[wid] = len(ids)
         all_completions += ids
+    lost = sorted(set(baseline) - set(per_worker))
     completion_counts = Counter(all_completions)
     duplicates = sum(c - 1 for c in completion_counts.values() if c > 1)
-    stats = [Counter(http_json(f"{w}/stats")["totals"]) - stats_before[w] for w in workers]
     dup_deliveries = sum(t.get("DuplicateDeliveries", 0) for t in stats)
     failures = sum(t.get("TaskFailures", 0) for t in stats)
 
@@ -161,6 +189,7 @@ def main() -> None:
         "duplicate_completions": duplicates,
         "duplicate_deliveries_suppressed": dup_deliveries,
         "worker_completions_match_ledger": set(all_completions) == done_ids,
+        "workers_lost": lost,
         "pick_failures": failures,
         "observed_failure_rate": round(failures / max(1, failures + len(done_ids)), 4),
         "attempts_histogram": dict(sorted(attempts_hist.items())),
@@ -178,10 +207,14 @@ def main() -> None:
     print("\nPASS" if ok else "\nFAIL: duplicates or lost tasks; see above")
 
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / f"loadtest-{time.strftime('%Y%m%d-%H%M%S')}.json"
-    path.write_text(json.dumps(results, indent=2))
-    print(f"saved {path}")
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / f"loadtest-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        path.write_text(json.dumps(results, indent=2))
+        print(f"saved {path}")
+    except OSError as e:  # e.g. a read-only container filesystem; the results are printed above
+        print(f"could not save results: {e}")
+    print("RESULTS_JSON " + json.dumps(results))
     raise SystemExit(0 if ok else 1)
 
 

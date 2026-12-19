@@ -106,9 +106,11 @@ dispatcher/
   static/index.html the warehouse floor UI (canvas, no build step)
   infra.py          up | down | status | purge
 loadtest/run.py     10k-task load test with reconciliation
+infra/terraform/    queues, ledger, DLQ alarm, least-privilege IAM policy (AWS or LocalStack)
+k8s/                kind cluster, LocalStack, services, load-test Job
 tests/unit/         moto-based, no Docker needed
 tests/integration/  against the running stack (real DynamoDB semantics)
-scripts/            local_stack.py (no-Docker mode), CI helpers
+scripts/            local_stack.py (no-Docker mode), chaos_test.sh, CI helpers
 ```
 
 ## Running it
@@ -169,6 +171,55 @@ WORKER_ID=robot-1 uvicorn dispatcher.worker:app --port 8001
 
 The services run on your machine and talk to real SQS, DynamoDB and CloudWatch, so there's
 nothing to host. Open CloudWatch → Dashboards → `WarehouseDispatcher`.
+
+### Option D: Kubernetes (kind) + Terraform, with a chaos test
+
+The same image runs on a local 3-node [kind](https://kind.sigs.k8s.io/) cluster, with LocalStack
+inside the cluster and Terraform creating the AWS resources. CI runs exactly these steps
+(`.github/workflows/k8s.yml`).
+
+```bash
+kind create cluster --name dispatcher --config k8s/kind-config.yaml
+kubectl apply -f k8s/namespace.yaml -f k8s/localstack.yaml
+kubectl -n dispatcher rollout status deploy/localstack --timeout=300s
+kubectl -n dispatcher port-forward svc/localstack 4566:4566 &
+
+pip install terraform-local                      # tflocal = terraform pointed at LocalStack
+(cd infra/terraform && tflocal init && tflocal apply -auto-approve)
+
+docker build -t warehouse-dispatcher:dev . && kind load docker-image warehouse-dispatcher:dev --name dispatcher
+kubectl apply -f k8s/config-local.yaml -f k8s/app.yaml
+kubectl -n dispatcher port-forward svc/order-service 8000:8000 &   # floor UI at http://127.0.0.1:8000
+
+TASKS=2000 ./scripts/chaos_test.sh               # kill a robot mid-run, then reconcile
+kind delete cluster --name dispatcher            # teardown
+```
+
+**Chaos test.** The load test runs inside the cluster as a Job (`k8s/loadtest-job.yaml`), so it
+reaches every robot pod through the headless `worker` Service. Once all orders are submitted,
+the script force-deletes one worker pod with no grace period, like a robot losing power. The
+messages it held stay invisible for the 30 s visibility timeout, and its ledger claims stay held
+for the 30 s lease. After that, another robot takes them over. The run passes only if no task
+is lost and none is completed twice.
+
+What it can't see: a killed pod's in-memory `/completed` list dies with it. That worker is
+reported under `workers_lost`, and the duplicate check covers only the surviving workers' lists
+(the ledger still covers every task). The killed delivery also counts toward `maxReceiveCount`,
+so a few tasks can reach the DLQ after only two real failures.
+
+| Design choice | Why |
+|---|---|
+| Terraform for AWS resources, `infra.py` kept | Terraform is the reviewable, repeatable path for a real account. `infra.py` still powers Compose, no-Docker mode and the load test's reset, so the names and settings live in both. `infra/terraform/main.tf` notes which env var each variable mirrors. |
+| No queue URLs in config | Services look queues up by name, so one ConfigMap works for LocalStack and AWS. |
+| Two probes on the order service | Readiness uses `/ready` (SQS reachable), so traffic waits for the queue. Liveness uses `/health`, so a slow SQS never causes a restart loop. |
+| Headless `worker` Service | DNS returns one address per pod, which is what the floor UI and load test need. It replaces Docker DNS from Compose. |
+| `enableServiceLinks: false` | Otherwise Kubernetes injects `WORKER_PORT=tcp://...` into every pod, which `floor.py` reads as a port number. |
+| Credentials in a Secret | Fake for LocalStack. On EKS, use Pod Identity or IRSA with the Terraform policy and delete the Secret. |
+| IAM policy, not user, in Terraform | An access key created by Terraform would sit in its state file. The policy grants only the runtime calls the services make (no Scan, CreateTable or PurgeQueue). Metrics are restricted to the `WarehouseDispatcher` namespace. |
+
+On real AWS: `cd infra/terraform && terraform init && terraform apply`, then attach the
+`warehouse-dispatcher-app` policy to the identity the services run as. `terraform destroy` removes
+everything it created. Terraform doesn't create the CloudWatch dashboard yet; `infra up` still does.
 
 ## Tests
 
@@ -297,8 +348,8 @@ publishes to them, and they expire after 15 months.
   SQS visibility timeout during long picks.
 - **"Held" deliveries count toward `maxReceiveCount`.** A task held by a slow robot can reach the
   DLQ without ever failing. Rare at these settings; a heartbeat fixes it too.
-- **The DLQ has no consumer.** Next steps: a redrive tool (SQS `StartMessageMoveTask`) and a
-  CloudWatch alarm on DLQ depth > 0.
+- **The DLQ has no consumer.** Terraform now adds a CloudWatch alarm on DLQ depth > 0 (wire
+  `alarm_actions` to SNS to get an email). Next step: a redrive tool (SQS `StartMessageMoveTask`).
 - **The `/completed` list lives in memory.** It's a test aid that resets on restart. It isn't
   durable state.
 - **Local throughput isn't AWS throughput.** LocalStack/moto run on one machine and have
@@ -307,7 +358,8 @@ publishes to them, and they expire after 15 months.
   and each worker keeps only its last 500 outcomes. That's fine for a handful of robots and
   viewers. At fleet scale, workers would publish events (SNS/Kinesis) and the UI would subscribe
   over a WebSocket.
-- **No auth on the HTTP API, no TLS, no IAM least-privilege policy.** Out of scope for a local
-  demo. In production: IAM roles per service and API Gateway or ALB authentication.
+- **No auth on the HTTP API, no TLS.** Out of scope for a local demo. In production: API Gateway or
+  ALB authentication. Terraform defines a least-privilege IAM policy, but both services share it;
+  separate roles per service would tighten it further.
 - **One task per order line.** Real systems batch picks by zone and route robots, which is a
   scheduling problem this project deliberately leaves out.

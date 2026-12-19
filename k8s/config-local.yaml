@@ -1,0 +1,35 @@
+# Settings for running against in-cluster LocalStack. The keys are exactly the
+# environment variables dispatcher/config.py reads; names must match
+# infra/terraform (its variable defaults are the same values).
+#
+# Queue URLs are not configured: the services look them up by name
+# (GetQueueUrl), so the same config works on LocalStack and real AWS.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: dispatcher-config, namespace: dispatcher }
+data:
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://localstack.dispatcher.svc.cluster.local:4566
+  TASK_QUEUE_NAME: pick-tasks
+  DLQ_NAME: pick-tasks-dlq
+  LEDGER_TABLE: task-ledger
+  VISIBILITY_TIMEOUT_S: "30"
+  LEASE_S: "30"
+  MAX_RECEIVE_COUNT: "3"
+  FAILURE_RATE: "0.1"
+  POLL_THREADS: "4"
+  RETRY_BACKOFF_S: "2"
+  METRICS_NAMESPACE: WarehouseDispatcher
+  # The floor UI finds every robot by resolving this headless Service.
+  WORKER_DNS: worker.dispatcher.svc.cluster.local
+---
+# LocalStack accepts any credentials. Kept in a Secret anyway, so switching
+# to real AWS means replacing this object, not editing the ConfigMap. On EKS,
+# prefer Pod Identity or IRSA and delete this Secret entirely.
+apiVersion: v1
+kind: Secret
+metadata: { name: aws-credentials, namespace: dispatcher }
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
